@@ -42,7 +42,8 @@ fn running_as_root() -> bool {
 /// Every setting the implementations read, cleared so the caller's can't leak in.
 const SETTINGS: &[&str] = &["REAP_ROOTS", "REAP_TEMP_ROOTS", "REAP_AGE_DAYS", "REAP_TERRAFORM",
     "REAP_SHARED_BUILD_DIR", "REAP_SHARED_CAP_GB", "REAP_LOW_FREE_GB",
-    "REAP_LOW_FREE_AGE_HOURS", "REAP_WORKTREES", "REAP_WORKTREE_AGE_DAYS", "DRY_RUN"];
+    "REAP_LOW_FREE_AGE_HOURS", "REAP_WORKTREES", "REAP_WORKTREE_AGE_DAYS",
+    "REAP_DOCKER_BUILD_CACHE", "REAP_DOCKER_CACHE_AGE_HOURS", "DRY_RUN"];
 
 /// A throwaway tree of checkouts, temp dirs and build output.
 struct Fixture {
@@ -1313,4 +1314,182 @@ fn r27_worktree_whose_head_has_no_reflog_is_kept() {
     assert_eq!(run.code(), 0, "{}", run.stdout());
     assert!(f.exists("git/repo-review"), "{}", run.stdout());
     assert!(!f.exists("tmp/job"), "the build-dir pass still ran: {}", run.stdout());
+}
+
+// --- Docker build cache (REAP_DOCKER_BUILD_CACHE=1) --------------------------------
+
+const DOCKER_ON: (&str, &str) = ("REAP_DOCKER_BUILD_CACHE", "1");
+
+/// Fake `docker` and `colima` that record every call. They live in a dir of their
+/// own, first on PATH: writing through `path_without`'s symlinks would overwrite the
+/// real commands. Behavior is switched by files in that dir: `daemon-down`,
+/// `prune-fails`, `colima-running`.
+struct FakeDocker {
+    dir: PathBuf,
+    path: String,
+}
+
+impl FakeDocker {
+    fn new(f: &Fixture) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = f.path("fakebin");
+        fs::create_dir_all(&dir).unwrap();
+        let d = dir.display();
+        let docker = format!(r#"#!/bin/sh
+echo "docker $*" >> "{d}/calls"
+case "$1" in
+  info) [ -e "{d}/daemon-down" ] && exit 1; exit 0 ;;
+  builder) [ -e "{d}/prune-fails" ] && {{ echo "Error response from daemon" >&2; exit 1; }}
+           printf 'ID\tRECLAIMABLE\tSIZE\nTotal:\t1.5GB\n'; exit 0 ;;
+esac
+exit 0
+"#);
+        let colima = format!(r#"#!/bin/sh
+echo "colima $*" >> "{d}/calls"
+case "$1" in
+  status) [ -e "{d}/colima-running" ] || exit 1; exit 0 ;;
+esac
+exit 0
+"#);
+        for (name, body) in [("docker", docker), ("colima", colima)] {
+            fs::write(dir.join(name), body).unwrap();
+            fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+        FakeDocker { dir, path }
+    }
+
+    fn set(&self, flag: &str) -> &Self {
+        fs::write(self.dir.join(flag), "").unwrap();
+        self
+    }
+
+    fn calls(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.join("calls")).unwrap_or_default().lines().map(str::to_owned).collect()
+    }
+
+    fn pruned(&self) -> Vec<String> {
+        self.calls().into_iter().filter(|c| c.starts_with("docker builder prune")).collect()
+    }
+
+    fn trimmed(&self) -> bool {
+        self.calls().iter().any(|c| c.starts_with("colima ssh") && c.contains("fstrim"))
+    }
+}
+
+#[test]
+fn r28_docker_build_cache_is_left_alone_by_default() {
+    let f = Fixture::new();
+    let d = FakeDocker::new(&f);
+    let run = f.run(&[], &[("PATH", &d.path)]);
+    assert_eq!(run.code(), 0, "{}", run.stdout());
+    assert_eq!(d.calls(), Vec::<String>::new(), "docker or colima was called");
+}
+
+#[test]
+fn r28_build_cache_unused_for_the_age_is_pruned() {
+    let f = Fixture::new();
+    let d = FakeDocker::new(&f);
+    let run = f.run(&[], &[("PATH", &d.path), DOCKER_ON]);
+    assert_eq!(run.code(), 0, "{}", run.stdout());
+    assert_eq!(d.pruned(), vec!["docker builder prune --all --force --filter until=24h"]);
+    assert!(run.stdout().contains("docker build cache: pruned 1.5GB (unused 24h+)"), "{}", run.stdout());
+}
+
+#[test]
+fn r28_build_cache_age_is_configurable() {
+    let f = Fixture::new();
+    let d = FakeDocker::new(&f);
+    let run = f.run(&[], &[("PATH", &d.path), DOCKER_ON, ("REAP_DOCKER_CACHE_AGE_HOURS", "6")]);
+    assert_eq!(run.code(), 0, "{}", run.stdout());
+    assert_eq!(d.pruned(), vec!["docker builder prune --all --force --filter until=6h"]);
+}
+
+#[test]
+fn r28_unreachable_daemon_is_skipped_without_failing() {
+    // Colima stopped or restarting is normal for an hourly job.
+    let f = Fixture::new();
+    let d = FakeDocker::new(&f);
+    d.set("daemon-down").set("colima-running");
+    let run = f.run(&[], &[("PATH", &d.path), DOCKER_ON]);
+    assert_eq!(run.code(), 0, "{}", run.stdout());
+    assert!(d.pruned().is_empty());
+    assert!(!d.trimmed());
+    assert!(run.stdout().contains("skip docker build cache: daemon not reachable"), "{}", run.stdout());
+}
+
+#[test]
+fn r28_missing_docker_is_skipped_without_failing() {
+    let f = Fixture::new();
+    let path = path_without(&f, "docker", None);
+    let run = f.run(&[], &[("PATH", &path), DOCKER_ON]);
+    assert_eq!(run.code(), 0, "{}", run.stdout());
+    assert!(run.stdout().contains("skip docker build cache: docker not found"), "{}", run.stdout());
+}
+
+#[test]
+fn r28_failed_prune_is_reported_and_exits_nonzero_after_finishing() {
+    let f = Fixture::new();
+    f.cargo_dir("tmp/job", "CACHEDIR.TAG").age("tmp", 10);
+    let d = FakeDocker::new(&f);
+    d.set("prune-fails").set("colima-running");
+    let run = f.run(&[], &[("PATH", &d.path), DOCKER_ON]);
+    assert_eq!(run.code(), 1, "{}", run.stdout());
+    assert!(run.stdout().contains("FAILED  docker build cache prune"), "{}", run.stdout());
+    assert!(!f.exists("tmp/job"), "the build-dir pass still ran");
+    assert!(!d.trimmed(), "trimmed after a failed prune");
+}
+
+#[test]
+fn r28_colima_disk_is_trimmed_after_a_prune() {
+    // Without fstrim the VM's disk image keeps its size and macOS gets nothing back.
+    let f = Fixture::new();
+    let d = FakeDocker::new(&f);
+    d.set("colima-running");
+    let run = f.run(&[], &[("PATH", &d.path), DOCKER_ON]);
+    assert_eq!(run.code(), 0, "{}", run.stdout());
+    let calls = d.calls();
+    let prune = calls.iter().position(|c| c.starts_with("docker builder prune")).expect("pruned");
+    let trim = calls.iter().position(|c| c.starts_with("colima ssh")).expect("trimmed");
+    assert!(prune < trim, "{calls:?}");
+    assert_eq!(calls[trim], "colima ssh -- sudo fstrim -a");
+}
+
+#[test]
+fn r28_no_trim_without_a_running_colima() {
+    let f = Fixture::new();
+    let d = FakeDocker::new(&f);
+    let run = f.run(&[], &[("PATH", &d.path), DOCKER_ON]);
+    assert_eq!(run.code(), 0, "{}", run.stdout());
+    assert_eq!(d.pruned().len(), 1);
+    assert!(!d.trimmed());
+}
+
+#[test]
+fn r28_dry_run_prunes_and_trims_nothing() {
+    let f = Fixture::new();
+    let d = FakeDocker::new(&f);
+    d.set("colima-running");
+    let run = f.run(&["--dry-run"], &[("PATH", &d.path), DOCKER_ON]);
+    let run2 = f.run(&[], &[("PATH", &d.path), DOCKER_ON, ("DRY_RUN", "1")]);
+    for r in [&run, &run2] {
+        assert_eq!(r.code(), 0, "{}", r.stdout());
+        assert!(r.stdout().contains("would prune docker build cache unused 24h+"), "{}", r.stdout());
+    }
+    assert!(d.pruned().is_empty());
+    assert!(!d.trimmed());
+}
+
+#[test]
+fn r28_invalid_docker_settings_stop_before_deleting_anything() {
+    for (var, bad) in [("REAP_DOCKER_BUILD_CACHE", "yes"), ("REAP_DOCKER_CACHE_AGE_HOURS", "0"),
+                       ("REAP_DOCKER_CACHE_AGE_HOURS", "24h")] {
+        let f = Fixture::new();
+        f.cargo_dir("tmp/job", "CACHEDIR.TAG").age("tmp", 10);
+        let d = FakeDocker::new(&f);
+        let run = f.run(&[], &[("PATH", &d.path), DOCKER_ON, (var, bad)]);
+        assert_eq!(run.code(), 2, "{var}={bad}: {}", run.stdout());
+        assert!(f.exists("tmp/job"), "{var}={bad} deleted");
+        assert!(d.pruned().is_empty(), "{var}={bad} pruned");
+    }
 }

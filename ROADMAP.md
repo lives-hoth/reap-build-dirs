@@ -39,6 +39,8 @@ should make the "delete it" answer impossible to reach by accident.
   linked worktrees whose HEAD reflog shows no move for `REAP_WORKTREE_AGE_DAYS`,
   archiving unpushed detached HEADs first. In the script; moves to Rust after cargo
   discovery.
+- **Docker build cache** (`r28_…`) — `REAP_DOCKER_BUILD_CACHE=1` prunes cache unused
+  for `REAP_DOCKER_CACHE_AGE_HOURS` and trims a running Colima VM's disk. In the script.
 
 ## Next
 

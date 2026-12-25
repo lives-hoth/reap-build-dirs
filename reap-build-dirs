@@ -36,6 +36,9 @@ Environment:
                          uncommitted work (see below)  (default: 0)
   REAP_WORKTREE_AGE_DAYS idle days before such a worktree is removed, at least 1
                          (default: 3)
+  REAP_DOCKER_BUILD_CACHE  1 to also prune Docker build cache  (default: 0)
+  REAP_DOCKER_CACHE_AGE_HOURS  hours unused before build cache is pruned,
+                         at least 1  (default: 24)
   DRY_RUN                1 to report without deleting  (same as --dry-run)
 
 A worktree is removed only when it is a linked worktree (never a main checkout),
@@ -45,6 +48,11 @@ Commits it holds that no remote branch has are kept under
 refs/archive/worktrees/ in the parent repo first; a branch checked out there
 keeps its own ref. Removal uses plain `git worktree remove`, which itself refuses
 a dirty tree.
+
+Docker build cache is pruned with `docker builder prune --all --force --filter
+until=<hours>h`. A missing docker or an unreachable daemon is skipped, not a
+failure. When `colima status` succeeds, `colima ssh -- sudo fstrim -a` follows,
+so the VM's disk image gives the space back to the host.
 EOF
 }
 
@@ -68,10 +76,13 @@ LOW_FREE_GB=${REAP_LOW_FREE_GB:-150}
 LOW_FREE_AGE_HOURS=${REAP_LOW_FREE_AGE_HOURS:-16}
 WORKTREES=${REAP_WORKTREES:-0}
 WORKTREE_AGE_DAYS=${REAP_WORKTREE_AGE_DAYS:-3}
+DOCKER_CACHE=${REAP_DOCKER_BUILD_CACHE:-0}
+DOCKER_CACHE_AGE_HOURS=${REAP_DOCKER_CACHE_AGE_HOURS:-24}
 
 die() { echo "reap-build-dirs: $*" >&2; exit 2; }
 case "$TERRAFORM" in 0|1) ;; *) die "REAP_TERRAFORM must be 0 or 1 (got '$TERRAFORM')" ;; esac
 case "$WORKTREES" in 0|1) ;; *) die "REAP_WORKTREES must be 0 or 1 (got '$WORKTREES')" ;; esac
+case "$DOCKER_CACHE" in 0|1) ;; *) die "REAP_DOCKER_BUILD_CACHE must be 0 or 1 (got '$DOCKER_CACHE')" ;; esac
 # Leading zeros would make bash read a number as octal. Past 9 digits a size in KB
 # overflows bash's 64-bit arithmetic and wraps negative. A bad age would reach find
 # as an invalid -mmin and make every dir look idle.
@@ -87,6 +98,7 @@ SHARED_CAP_GB=$(whole_num REAP_SHARED_CAP_GB "$SHARED_CAP_GB" 0) || exit 2
 LOW_FREE_GB=$(whole_num REAP_LOW_FREE_GB "$LOW_FREE_GB" 0) || exit 2
 LOW_FREE_AGE_HOURS=$(whole_num REAP_LOW_FREE_AGE_HOURS "$LOW_FREE_AGE_HOURS" 1) || exit 2
 WORKTREE_AGE_DAYS=$(whole_num REAP_WORKTREE_AGE_DAYS "$WORKTREE_AGE_DAYS" 1) || exit 2
+DOCKER_CACHE_AGE_HOURS=$(whole_num REAP_DOCKER_CACHE_AGE_HOURS "$DOCKER_CACHE_AGE_HOURS" 1) || exit 2
 # git tells a main checkout from a worktree. Without it a main checkout's target/
 # would look unprotected, so don't run at all.
 git --version >/dev/null 2>&1 || die "git must be runnable to recognize main checkouts ('git --version' failed)"
@@ -291,6 +303,28 @@ if [ -n "$shared_real" ]; then
     else
       reap "$shared_real" "shared build-dir over ${SHARED_CAP_GB} GiB"
     fi
+  fi
+fi
+
+# Docker build cache lives inside the daemon (on macOS, inside a VM), so file ages
+# can't judge it: BuildKit's own last-used time does, through --filter until=.
+if [ "$DOCKER_CACHE" = 1 ]; then
+  if ! command -v docker >/dev/null 2>&1; then
+    log "skip docker build cache: docker not found"
+  elif ! docker info >/dev/null 2>&1; then
+    log "skip docker build cache: daemon not reachable"
+  elif [ "$DRY_RUN" = 1 ]; then
+    log "would prune docker build cache unused ${DOCKER_CACHE_AGE_HOURS}h+"
+  elif out=$(docker builder prune --all --force --filter "until=${DOCKER_CACHE_AGE_HOURS}h" 2>&1); then
+    total=$(printf '%s\n' "$out" | awk '/^Total:/ {print $2}')
+    log "docker build cache: pruned ${total:-0B} (unused ${DOCKER_CACHE_AGE_HOURS}h+)"
+    # Freed blocks stay in Colima's disk image until the guest discards them.
+    if command -v colima >/dev/null 2>&1 && colima status >/dev/null 2>&1; then
+      colima ssh -- sudo fstrim -a >/dev/null 2>&1 || log "colima fstrim failed; space returns to the host on its next trim"
+    fi
+  else
+    log "FAILED  docker build cache prune: $(printf '%s' "$out" | head -1)"
+    failures=$((failures + 1))
   fi
 fi
 

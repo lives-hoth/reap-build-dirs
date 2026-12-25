@@ -26,6 +26,7 @@ $ reap-build-dirs --dry-run
 | Cargo build dirs | under `REAP_ROOTS`, plus the temp dirs (4 levels deep) | nothing written for `REAP_AGE_DAYS`, or for `REAP_LOW_FREE_AGE_HOURS` while free space is under `REAP_LOW_FREE_GB` |
 | `.terraform` dirs | in **linked git worktrees** under `REAP_ROOTS` | nothing written in it, or to its module's files, for `REAP_AGE_DAYS` |
 | Idle linked git worktrees, only with `REAP_WORKTREES=1` | under `REAP_ROOTS` | HEAD has not moved for `REAP_WORKTREE_AGE_DAYS`, and the tree is clean, unlocked and not any process's working directory (see below) |
+| Docker build cache, only with `REAP_DOCKER_BUILD_CACHE=1` | the Docker daemon | unused for `REAP_DOCKER_CACHE_AGE_HOURS`, by BuildKit's own last-used time (see below) |
 | A shared cargo `build-dir` (not recommended, see below) | `REAP_SHARED_BUILD_DIR`, if you set it | larger than `REAP_SHARED_CAP_GB`, and no cargo or rustc is running |
 
 Everything it deletes is a cache. The next `cargo build` or `terraform init`
@@ -79,6 +80,18 @@ A detached HEAD with commits no remote branch has is saved first as
 `refs/archive/worktrees/<path>` in the parent repo; a checked-out branch keeps its own
 ref. Removal is plain `git worktree remove`, which itself refuses a dirty tree.
 
+## Pruning Docker build cache
+
+Off by default. With `REAP_DOCKER_BUILD_CACHE=1`, each run calls
+`docker builder prune --all --force --filter until=<REAP_DOCKER_CACHE_AGE_HOURS>h`,
+so only cache BuildKit hasn't used in that time goes. Images, containers and volumes
+are never touched. A missing `docker` or an unreachable daemon (Colima stopped) is
+logged and skipped, not a failure; a prune that fails counts as a failed delete.
+
+On macOS with Colima, freed space stays inside the VM's disk image until the guest
+discards it. So when `colima status` succeeds, a prune is followed by
+`colima ssh -- sudo fstrim -a` (default Colima profile only).
+
 ## Install
 
 Requires bash, git and standard find/du/df. Runs on macOS and Linux.
@@ -126,6 +139,8 @@ journalctl --user -u reap-build-dirs     # the log
 | `REAP_SHARED_CAP_GB` | `100` | Size at which the shared build-dir is wiped |
 | `REAP_WORKTREES` | `0` | `1` also removes idle linked worktrees that hold no uncommitted work |
 | `REAP_WORKTREE_AGE_DAYS` | `3` | Days since a worktree's HEAD last moved before it is removed (at least 1) |
+| `REAP_DOCKER_BUILD_CACHE` | `0` | `1` also prunes Docker build cache |
+| `REAP_DOCKER_CACHE_AGE_HOURS` | `24` | Hours unused before build cache is pruned (at least 1) |
 | `DRY_RUN` | `0` | `1` reports without deleting, same as `--dry-run` |
 
 ## Exit status
