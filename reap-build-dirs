@@ -191,11 +191,13 @@ if [ "$WORKTREES" = 1 ]; then
       if printf '%s\n' "$busy_cwds" | grep -qxF -e "$w" || printf '%s\n' "$busy_cwds" | grep -qF -e "$w/"; then
         continue
       fi
-      # Idle by HEAD movement (checkout, commit, reset) and the last commit: file
-      # mtimes are unreliable here, since `git status` and editors rewrite them.
-      moved=$(git -C "$w" log -g -1 --format=%ct 2>/dev/null); moved=${moved:-0}
-      committed=$(git -C "$w" log -1 --format=%ct 2>/dev/null); committed=${committed:-0}
-      [ "$committed" -gt "$moved" ] && moved=$committed
+      # Idle by when HEAD last moved (checkout, commit, reset), from this worktree's
+      # HEAD reflog: file mtimes are unreliable, since `git status` and editors
+      # rewrite them. %gd with --date=unix prints HEAD@{<seconds>}. The commit's own
+      # date (%ct) would make a worktree checked out today at an old commit look
+      # idle. No reflog entry: keep it.
+      moved=$(git -C "$w" log -g -1 --format=%gd --date=unix HEAD 2>/dev/null | tr -dc 0-9)
+      [ -n "$moved" ] || continue
       [ $(( (now_s - moved) / 60 )) -ge "$wt_min" ] || continue
       # Any tracked edit or untracked file means work only this tree has.
       st=$(git -C "$w" status --porcelain 2>/dev/null) || continue

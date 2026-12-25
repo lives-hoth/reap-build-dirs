@@ -42,7 +42,7 @@ fn running_as_root() -> bool {
 /// Every setting the implementations read, cleared so the caller's can't leak in.
 const SETTINGS: &[&str] = &["REAP_ROOTS", "REAP_TEMP_ROOTS", "REAP_AGE_DAYS", "REAP_TERRAFORM",
     "REAP_SHARED_BUILD_DIR", "REAP_SHARED_CAP_GB", "REAP_LOW_FREE_GB",
-    "REAP_LOW_FREE_AGE_HOURS", "DRY_RUN"];
+    "REAP_LOW_FREE_AGE_HOURS", "REAP_WORKTREES", "REAP_WORKTREE_AGE_DAYS", "DRY_RUN"];
 
 /// A throwaway tree of checkouts, temp dirs and build output.
 struct Fixture {
@@ -72,7 +72,12 @@ impl Fixture {
     }
 
     fn git(&self, args: &[&str]) {
+        self.git_env(args, &[]);
+    }
+
+    fn git_env(&self, args: &[&str], env: &[(&str, &str)]) {
         let ok = Command::new("git")
+            .envs(env.iter().copied())
             .args(["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@t"])
             // Otherwise `commit` starts a detached `git maintenance`, whose lock files
             // can vanish while a test walks the tree to age it.
@@ -1114,4 +1119,198 @@ fn as_superuser(cmd: &[&str]) -> bool {
 fn set_mode(p: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+// --- Idle linked worktrees (REAP_WORKTREES=1) --------------------------------------
+
+const WORKTREES_ON: (&str, &str) = ("REAP_WORKTREES", "1");
+
+/// `GIT_COMMITTER_DATE` for `days` ago. Git stamps reflog entries with it, so a
+/// worktree added under it records its HEAD as having moved then.
+fn git_date_days_ago(days: u64) -> String {
+    let t = SystemTime::now() - Duration::from_secs(days * 86400);
+    format!("@{} +0000", t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs())
+}
+
+impl Fixture {
+    /// A main checkout at `git/<name>` whose only commit is `days` old.
+    fn main_checkout_committed_days_ago(&self, name: &str, days: u64) -> &Self {
+        let p = self.path(&format!("git/{name}"));
+        fs::create_dir_all(&p).unwrap();
+        let p = p.to_str().unwrap().to_owned();
+        let date = git_date_days_ago(days);
+        let env = [("GIT_COMMITTER_DATE", date.as_str()), ("GIT_AUTHOR_DATE", date.as_str())];
+        self.git(&["-C", &p, "init", "-q"]);
+        self.git_env(&["-C", &p, "commit", "-q", "--allow-empty", "-m", "init"], &env);
+        self
+    }
+
+    /// A detached linked worktree of `git/<main>` at `git/<name>`, its HEAD last moved
+    /// `days` ago.
+    fn worktree_moved_days_ago(&self, main: &str, name: &str, days: u64) -> &Self {
+        let m = self.path(&format!("git/{main}"));
+        let w = self.path(&format!("git/{name}"));
+        let date = git_date_days_ago(days);
+        self.git_env(&["-C", m.to_str().unwrap(), "worktree", "add", "-q", "--detach", w.to_str().unwrap()],
+            &[("GIT_COMMITTER_DATE", date.as_str())]);
+        self
+    }
+
+    fn rev_parse(&self, dir: &str, rev: &str) -> Option<String> {
+        let out = Command::new("git").args(["-C", self.path(dir).to_str().unwrap(), "rev-parse", "--verify", "-q", rev])
+            .output().expect("run git");
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+}
+
+/// An idle, clean, detached worktree: the case every keep rule below starts from.
+fn idle_worktree() -> Fixture {
+    let f = Fixture::new();
+    f.main_checkout_committed_days_ago("repo", 30).worktree_moved_days_ago("repo", "repo-review", 10);
+    f
+}
+
+#[test]
+fn r27_worktrees_are_left_alone_by_default() {
+    let f = idle_worktree();
+    let run = f.run(&[], &[]);
+    assert_eq!(run.code(), 0, "{}", run.stdout());
+    assert!(f.exists("git/repo-review"));
+}
+
+#[test]
+fn r27_idle_clean_worktree_is_removed() {
+    let f = idle_worktree();
+    let run = f.run(&[], &[WORKTREES_ON]);
+    assert_eq!(run.code(), 0, "{}", run.stdout());
+    assert!(!f.exists("git/repo-review"), "{}", run.stdout());
+    assert!(f.exists("git/repo"));
+}
+
+#[test]
+fn r27_worktree_just_checked_out_at_an_old_commit_is_kept() {
+    // Idle means HEAD has not moved, not that the commit is old: a review worktree is
+    // usually created today at a commit from days ago.
+    let f = Fixture::new();
+    f.main_checkout_committed_days_ago("repo", 30).worktree_moved_days_ago("repo", "repo-review", 0);
+    let run = f.run(&[], &[WORKTREES_ON]);
+    assert_eq!(run.code(), 0, "{}", run.stdout());
+    assert!(f.exists("git/repo-review"), "{}", run.stdout());
+}
+
+#[test]
+fn r27_worktree_idle_for_less_than_the_age_is_kept() {
+    let f = Fixture::new();
+    f.main_checkout_committed_days_ago("repo", 30).worktree_moved_days_ago("repo", "repo-review", 2);
+    let run = f.run(&[], &[WORKTREES_ON]);
+    assert!(f.exists("git/repo-review"), "{}", run.stdout());
+    let run = f.run(&[], &[WORKTREES_ON, ("REAP_WORKTREE_AGE_DAYS", "1")]);
+    assert!(!f.exists("git/repo-review"), "{}", run.stdout());
+}
+
+#[test]
+fn r27_worktree_with_a_tracked_edit_is_kept() {
+    let f = idle_worktree();
+    let w = f.path("git/repo-review");
+    f.write("git/repo-review/file", "v1");
+    f.git_env(&["-C", w.to_str().unwrap(), "add", "file"], &[]);
+    f.git_env(&["-C", w.to_str().unwrap(), "commit", "-q", "-m", "add"],
+        &[("GIT_COMMITTER_DATE", git_date_days_ago(10).as_str())]);
+    f.write("git/repo-review/file", "v2");
+    let run = f.run(&[], &[WORKTREES_ON]);
+    assert!(f.exists("git/repo-review/file"), "{}", run.stdout());
+}
+
+#[test]
+fn r27_worktree_with_an_untracked_file_is_kept() {
+    let f = idle_worktree();
+    f.write("git/repo-review/notes.md", "only here");
+    let run = f.run(&[], &[WORKTREES_ON]);
+    assert!(f.exists("git/repo-review/notes.md"), "{}", run.stdout());
+}
+
+#[test]
+fn r27_locked_worktree_is_kept() {
+    let f = idle_worktree();
+    f.git(&["-C", f.path("git/repo").to_str().unwrap(), "worktree", "lock", f.path("git/repo-review").to_str().unwrap()]);
+    let run = f.run(&[], &[WORKTREES_ON]);
+    assert!(f.exists("git/repo-review"), "{}", run.stdout());
+}
+
+#[test]
+fn r27_worktree_a_process_is_working_in_is_kept() {
+    let f = idle_worktree();
+    fs::create_dir_all(f.path("git/repo-review/sub")).unwrap();
+    let mut child = Command::new("sleep").arg("60").current_dir(f.path("git/repo-review/sub")).spawn().unwrap();
+    let run = f.run(&[], &[WORKTREES_ON]);
+    child.kill().ok();
+    child.wait().ok();
+    assert!(f.exists("git/repo-review"), "{}", run.stdout());
+}
+
+#[test]
+fn r27_main_checkout_is_never_removed() {
+    let f = Fixture::new();
+    f.main_checkout_committed_days_ago("repo", 30);
+    let run = f.run(&[], &[WORKTREES_ON, ("REAP_WORKTREE_AGE_DAYS", "1")]);
+    assert_eq!(run.code(), 0, "{}", run.stdout());
+    assert!(f.exists("git/repo/.git"));
+}
+
+#[test]
+fn r27_detached_head_no_remote_has_is_archived_before_removal() {
+    let f = idle_worktree();
+    let head = f.rev_parse("git/repo-review", "HEAD").unwrap();
+    let run = f.run(&[], &[WORKTREES_ON]);
+    assert!(!f.exists("git/repo-review"), "{}", run.stdout());
+    assert_eq!(f.rev_parse("git/repo", "refs/archive/worktrees/git__repo-review").as_deref(), Some(head.as_str()));
+}
+
+#[test]
+fn r27_worktree_on_a_branch_keeps_its_branch_and_is_not_archived() {
+    let f = Fixture::new();
+    f.main_checkout_committed_days_ago("repo", 30);
+    let date = git_date_days_ago(10);
+    f.git_env(&["-C", f.path("git/repo").to_str().unwrap(), "worktree", "add", "-q", "-b", "feature",
+        f.path("git/repo-feature").to_str().unwrap()], &[("GIT_COMMITTER_DATE", date.as_str())]);
+    let run = f.run(&[], &[WORKTREES_ON]);
+    assert!(!f.exists("git/repo-feature"), "{}", run.stdout());
+    assert!(f.rev_parse("git/repo", "refs/heads/feature").is_some());
+    assert!(f.rev_parse("git/repo", "refs/archive/worktrees/git__repo-feature").is_none());
+}
+
+#[test]
+fn r27_dry_run_removes_and_archives_nothing() {
+    let f = idle_worktree();
+    let run = f.run(&["--dry-run"], &[WORKTREES_ON]);
+    let run2 = f.run(&[], &[WORKTREES_ON, ("DRY_RUN", "1")]);
+    for r in [&run, &run2] {
+        assert_eq!(r.code(), 0, "{}", r.stdout());
+        assert!(r.stdout().contains("would remove worktree"), "{}", r.stdout());
+    }
+    assert!(f.exists("git/repo-review"));
+    assert!(f.rev_parse("git/repo", "refs/archive/worktrees/git__repo-review").is_none());
+}
+
+#[test]
+fn r27_invalid_worktree_settings_stop_before_removing_anything() {
+    for (var, bad) in [("REAP_WORKTREES", "yes"), ("REAP_WORKTREE_AGE_DAYS", "0"), ("REAP_WORKTREE_AGE_DAYS", "3d")] {
+        let f = idle_worktree();
+        let run = f.run(&[], &[WORKTREES_ON, (var, bad)]);
+        assert_eq!(run.code(), 2, "{var}={bad}: {}", run.stdout());
+        assert!(f.exists("git/repo-review"), "{var}={bad} removed it");
+    }
+}
+
+#[test]
+fn r27_worktree_whose_head_has_no_reflog_is_kept() {
+    // Without a record of when HEAD moved, idleness is unknown: keep it, and still
+    // finish the rest of the run.
+    let f = idle_worktree();
+    f.cargo_dir("tmp/job", "CACHEDIR.TAG").age("tmp", 10);
+    fs::remove_file(f.path("git/repo/.git/worktrees/repo-review/logs/HEAD")).unwrap();
+    let run = f.run(&[], &[WORKTREES_ON]);
+    assert_eq!(run.code(), 0, "{}", run.stdout());
+    assert!(f.exists("git/repo-review"), "{}", run.stdout());
+    assert!(!f.exists("tmp/job"), "the build-dir pass still ran: {}", run.stdout());
 }
