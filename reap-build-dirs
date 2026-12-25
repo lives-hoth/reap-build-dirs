@@ -32,7 +32,19 @@ Environment:
   REAP_TERRAFORM         0 to skip .terraform dirs, 1 to include them  (default: 1)
   REAP_SHARED_BUILD_DIR  a cargo build-dir shared across workspaces  (default: unset)
   REAP_SHARED_CAP_GB     size that triggers wiping it  (default: 100)
+  REAP_WORKTREES         1 to also remove idle linked git worktrees that hold no
+                         uncommitted work (see below)  (default: 0)
+  REAP_WORKTREE_AGE_DAYS idle days before such a worktree is removed, at least 1
+                         (default: 3)
   DRY_RUN                1 to report without deleting  (same as --dry-run)
+
+A worktree is removed only when it is a linked worktree (never a main checkout),
+is not locked, has no tracked edits and no untracked files, no process has its
+working directory inside it, and its HEAD has not moved for REAP_WORKTREE_AGE_DAYS.
+Commits it holds that no remote branch has are kept under
+refs/archive/worktrees/ in the parent repo first; a branch checked out there
+keeps its own ref. Removal uses plain `git worktree remove`, which itself refuses
+a dirty tree.
 EOF
 }
 
@@ -54,9 +66,12 @@ SHARED_DIR=${REAP_SHARED_BUILD_DIR:-}
 SHARED_CAP_GB=${REAP_SHARED_CAP_GB:-100}
 LOW_FREE_GB=${REAP_LOW_FREE_GB:-150}
 LOW_FREE_AGE_HOURS=${REAP_LOW_FREE_AGE_HOURS:-16}
+WORKTREES=${REAP_WORKTREES:-0}
+WORKTREE_AGE_DAYS=${REAP_WORKTREE_AGE_DAYS:-3}
 
 die() { echo "reap-build-dirs: $*" >&2; exit 2; }
 case "$TERRAFORM" in 0|1) ;; *) die "REAP_TERRAFORM must be 0 or 1 (got '$TERRAFORM')" ;; esac
+case "$WORKTREES" in 0|1) ;; *) die "REAP_WORKTREES must be 0 or 1 (got '$WORKTREES')" ;; esac
 # Leading zeros would make bash read a number as octal. Past 9 digits a size in KB
 # overflows bash's 64-bit arithmetic and wraps negative. A bad age would reach find
 # as an invalid -mmin and make every dir look idle.
@@ -71,6 +86,7 @@ AGE_DAYS=$(whole_num REAP_AGE_DAYS "$AGE_DAYS" 1) || exit 2
 SHARED_CAP_GB=$(whole_num REAP_SHARED_CAP_GB "$SHARED_CAP_GB" 0) || exit 2
 LOW_FREE_GB=$(whole_num REAP_LOW_FREE_GB "$LOW_FREE_GB" 0) || exit 2
 LOW_FREE_AGE_HOURS=$(whole_num REAP_LOW_FREE_AGE_HOURS "$LOW_FREE_AGE_HOURS" 1) || exit 2
+WORKTREE_AGE_DAYS=$(whole_num REAP_WORKTREE_AGE_DAYS "$WORKTREE_AGE_DAYS" 1) || exit 2
 # git tells a main checkout from a worktree. Without it a main checkout's target/
 # would look unprotected, so don't run at all.
 git --version >/dev/null 2>&1 || die "git must be runnable to recognize main checkouts ('git --version' failed)"
@@ -152,6 +168,70 @@ if [ "$LOW_FREE_GB" -gt 0 ] && [ "$free_at_start" -lt $((LOW_FREE_GB * 1048576))
    [ $((LOW_FREE_AGE_HOURS * 60)) -lt "$age_min" ]; then
   log "low disk (free $(gib "$free_at_start") GiB < ${LOW_FREE_GB} GiB): cargo build dirs idle ${LOW_FREE_AGE_HOURS}h+ are deleted"
   cargo_min=$((LOW_FREE_AGE_HOURS * 60)) cargo_reason="cargo, idle ${LOW_FREE_AGE_HOURS}h+, low disk"
+fi
+
+# Idle linked worktrees that hold no uncommitted work. Runs before the build-dir
+# pass: removing a worktree takes its build dirs with it.
+if [ "$WORKTREES" = 1 ]; then
+  wt_min=$((WORKTREE_AGE_DAYS * 1440))
+  now_s=$(date +%s)
+  # Every process's working directory, once: a shell or agent sitting in a clean
+  # worktree is still using it.
+  busy_cwds=$(lsof -nP -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | sort -u)
+  wt_removed=0 wt_archived=0
+  while IFS= read -r repo; do
+    [ -O "$repo" ] || continue
+    git -C "$repo" worktree prune 2>/dev/null
+    main_wt=$(cd "$repo" && pwd -P)
+    # Porcelain blocks: worktree/HEAD/branch|detached/locked/prunable, blank-separated.
+    while IFS=$'\t' read -r w locked; do
+      [ -n "$w" ] && [ "$w" != "$main_wt" ] && [ -d "$w" ] && [ -O "$w" ] || continue
+      [ "$locked" = 1 ] && continue
+      [ "$(checkout_kind "$w")" = linked ] || continue
+      if printf '%s\n' "$busy_cwds" | grep -qxF -e "$w" || printf '%s\n' "$busy_cwds" | grep -qF -e "$w/"; then
+        continue
+      fi
+      # Idle by HEAD movement (checkout, commit, reset) and the last commit: file
+      # mtimes are unreliable here, since `git status` and editors rewrite them.
+      moved=$(git -C "$w" log -g -1 --format=%ct 2>/dev/null); moved=${moved:-0}
+      committed=$(git -C "$w" log -1 --format=%ct 2>/dev/null); committed=${committed:-0}
+      [ "$committed" -gt "$moved" ] && moved=$committed
+      [ $(( (now_s - moved) / 60 )) -ge "$wt_min" ] || continue
+      # Any tracked edit or untracked file means work only this tree has.
+      st=$(git -C "$w" status --porcelain 2>/dev/null) || continue
+      [ -z "$st" ] || continue
+      branch=$(git -C "$w" symbolic-ref -q --short HEAD 2>/dev/null)
+      unpushed=$(git -C "$w" rev-list --count HEAD --not --remotes 2>/dev/null) || continue
+      if [ -z "$branch" ] && [ "$unpushed" -gt 0 ]; then
+        name=$(printf '%s' "${w#"$HOME"/}" | sed 's|/|__|g; s|^\.||; s|__\.|__|g; s|\.\.|_|g; s|\.lock|_lock|g; s|\.$||')
+        if [ "$DRY_RUN" = 1 ]; then
+          log "would archive HEAD of $w as refs/archive/worktrees/$name"
+        elif git -C "$repo" update-ref "refs/archive/worktrees/$name" "$(git -C "$w" rev-parse HEAD)"; then
+          wt_archived=$((wt_archived + 1))
+        else
+          log "FAILED  archive ref for $w; worktree kept"; failures=$((failures + 1)); continue
+        fi
+      fi
+      age_d=$(( (now_s - moved) / 86400 ))
+      if [ "$DRY_RUN" = 1 ]; then
+        log "would remove worktree  $w  (${branch:-detached}, idle ${age_d}d)"
+      elif out=$(git -C "$repo" worktree remove "$w" 2>&1); then
+        log "removed worktree  $w  (${branch:-detached}, idle ${age_d}d)"
+        wt_removed=$((wt_removed + 1))
+      else
+        # git found something to protect (dirty tree, submodule): leave it.
+        log "kept worktree  $w  (git refused: $(printf '%s' "$out" | head -1))"
+      fi
+    done < <(git -C "$repo" worktree list --porcelain 2>/dev/null | awk '
+      /^worktree /{ if (w != "") print w "\t" l; w = substr($0, 10); l = 0 }
+      /^locked/{ l = 1 }
+      END{ if (w != "") print w "\t" l }')
+  done < <(
+    each_dir "$ROOTS" | while IFS= read -r r; do
+      find "$r" -maxdepth 3 \( -name node_modules -o -name target \) -prune -o -type d -name .git -print 2>/dev/null
+    done | while IFS= read -r g; do dirname "$g"; done | sort -u
+  )
+  [ "$DRY_RUN" = 1 ] || log "worktrees: removed $wt_removed, archived $wt_archived detached HEADs"
 fi
 
 # Shortest paths first, so a nested build dir is skipped once its parent is gone.
