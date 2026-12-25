@@ -35,6 +35,10 @@ should make the "delete it" answer impossible to reach by accident.
   `deps/` or `build/` under `debug/` or `release/`; 1.100 dropped `deps/`.
 - **Low disk** (`r26_…`) — under `REAP_LOW_FREE_GB` free, cargo build dirs go after
   `REAP_LOW_FREE_AGE_HOURS`. Decided in the script; moves to Rust with cargo discovery.
+- **Idle worktrees** (`r27_…`) — `REAP_WORKTREES=1` removes clean, unlocked, unused
+  linked worktrees whose HEAD reflog shows no move for `REAP_WORKTREE_AGE_DAYS`,
+  archiving unpushed detached HEADs first. In the script; moves to Rust after cargo
+  discovery.
 
 ## Next
 
