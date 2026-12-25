@@ -25,6 +25,7 @@ $ reap-build-dirs --dry-run
 |---|---|---|
 | Cargo build dirs | under `REAP_ROOTS`, plus the temp dirs (4 levels deep) | nothing written for `REAP_AGE_DAYS`, or for `REAP_LOW_FREE_AGE_HOURS` while free space is under `REAP_LOW_FREE_GB` |
 | `.terraform` dirs | in **linked git worktrees** under `REAP_ROOTS` | nothing written in it, or to its module's files, for `REAP_AGE_DAYS` |
+| Idle linked git worktrees, only with `REAP_WORKTREES=1` | under `REAP_ROOTS` | HEAD has not moved for `REAP_WORKTREE_AGE_DAYS`, and the tree is clean, unlocked and not any process's working directory (see below) |
 | A shared cargo `build-dir` (not recommended, see below) | `REAP_SHARED_BUILD_DIR`, if you set it | larger than `REAP_SHARED_CAP_GB`, and no cargo or rustc is running |
 
 Everything it deletes is a cache. The next `cargo build` or `terraform init`
@@ -63,6 +64,20 @@ is idle.
   (`CACHEDIR.TAG`, `.rustc_info.json`) and confirmed by a `debug/` or `release/`
   folder holding `deps/` (Rust 1.99 and earlier) or `build/` (1.100 on), never by
   the name `target`. This also catches custom names such as `.cargo-build-pr42`.
+
+## Removing idle worktrees
+
+Off by default: worktrees are checkouts, not build output. With `REAP_WORKTREES=1`, a
+linked worktree is removed when its HEAD (checkout, commit, reset) has not moved for
+`REAP_WORKTREE_AGE_DAYS`, by its own reflog rather than the commit's date, so a review
+checked out today at an old commit is kept. It is never a main checkout, and it is kept
+if it is locked, has tracked edits or untracked files, has no reflog entry, or is any
+process's working directory. A tool that works in a worktree by absolute path without
+`cd`-ing into it is not seen; lock such worktrees (`git worktree lock`).
+
+A detached HEAD with commits no remote branch has is saved first as
+`refs/archive/worktrees/<path>` in the parent repo; a checked-out branch keeps its own
+ref. Removal is plain `git worktree remove`, which itself refuses a dirty tree.
 
 ## Install
 
@@ -109,6 +124,8 @@ journalctl --user -u reap-build-dirs     # the log
 | `REAP_TERRAFORM` | `1` | `0` leaves `.terraform` dirs alone; any value but `0` or `1` stops the run |
 | `REAP_SHARED_BUILD_DIR` | unset | A cargo `build-dir` shared across workspaces |
 | `REAP_SHARED_CAP_GB` | `100` | Size at which the shared build-dir is wiped |
+| `REAP_WORKTREES` | `0` | `1` also removes idle linked worktrees that hold no uncommitted work |
+| `REAP_WORKTREE_AGE_DAYS` | `3` | Days since a worktree's HEAD last moved before it is removed (at least 1) |
 | `DRY_RUN` | `0` | `1` reports without deleting, same as `--dry-run` |
 
 ## Exit status
